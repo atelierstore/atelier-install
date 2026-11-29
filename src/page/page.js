@@ -192,6 +192,7 @@
         break;
       case "stopped":
         say(root, "what", view.what);
+        part(root, "apple-down").hidden = !view.apple_down;
         field(root, "next").replaceChildren(...view.next.map((line) => {
           const item = document.createElement("li");
           item.textContent = line;

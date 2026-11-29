@@ -234,6 +234,9 @@ p { margin: 0; }
 .big-check svg { width: 30px; height: 30px; fill: none; stroke: var(--ok-ink); stroke-width: 2.8; stroke-linecap: round; stroke-linejoin: round; }
 .card .big-check + h2 { margin-top: 12px; }
 .next { margin: 12px 0 0; padding-left: 1.2em; display: grid; gap: 6px; color: var(--ink-2); }
+/* A link that leaves the page, under the card's button: Apple's System Status. */
+.out-link { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; margin-top: 6px; font: 600 16px/1.3 var(--body); color: var(--link); text-decoration: none; }
+.out-link svg { flex: none; width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
 @media (prefers-reduced-motion: reduce) {
   .btn, .bar i { transition: none; }

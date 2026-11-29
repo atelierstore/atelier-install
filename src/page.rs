@@ -191,8 +191,13 @@ pub enum View {
     /// Installed: `release`, its name and version, and `handed` when
     /// Atelier has the pairing and the sign-in.
     Done { release: String, handed: bool },
-    /// Why the program stopped, and what to do.
-    Stopped { what: String, next: Vec<String> },
+    /// Why the program stopped, and what to do. `apple_down` when Apple's
+    /// servers failed, which links to Apple's System Status (#12).
+    Stopped {
+        what: String,
+        next: Vec<String>,
+        apple_down: bool,
+    },
     /// Stopped from the page, by its Stop the installer.
     Ended,
     /// The Install Atelier Shortcut is older than [`OLDEST`]: delete it,
@@ -533,6 +538,7 @@ fn stopped_view(stop: &Stop) -> View {
     View::Stopped {
         what: format!("{what}."),
         next,
+        apple_down: stop.apple_down,
     }
 }
 
@@ -1259,6 +1265,7 @@ mod tests {
             View::Stopped {
                 what: "No.".into(),
                 next: Vec::new(),
+                apple_down: false,
             },
             false,
         );
@@ -1660,7 +1667,7 @@ mod tests {
     #[test]
     fn says_a_stop_as_the_page_does() {
         let said = |stop: Stop| match stopped_view(&stop) {
-            View::Stopped { what, next } => (what, next),
+            View::Stopped { what, next, .. } => (what, next),
             _ => unreachable!(),
         };
         assert_eq!(
@@ -1686,6 +1693,15 @@ mod tests {
             .1,
             vec!["Open LocalDevVPN and tap Connect, on Wi-Fi, then run the Shortcut again."]
         );
+        let down = serde_json::to_value(stopped_view(
+            &Stop::new("Apple's servers aren't working right now")
+                .next("Try again later.")
+                .apple_down(),
+        ))
+        .unwrap();
+        assert_eq!(down["screen"], "stopped");
+        assert_eq!(down["what"], "Apple's servers aren't working right now.");
+        assert_eq!(down["apple_down"], true);
     }
 
     #[test]

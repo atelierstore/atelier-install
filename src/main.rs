@@ -311,6 +311,9 @@ fn main() -> ExitCode {
             for line in &stop.next {
                 eprintln!("  {line}");
             }
+            if stop.apple_down {
+                eprintln!("  Apple's System Status: {}", apple::SYSTEM_STATUS);
+            }
             ExitCode::FAILURE
         }
     }
@@ -341,6 +344,14 @@ fn earlier_shortcut() -> Stop {
 fn prepare(state: &State) {
     isideload::http::set_connector(Arc::new(|host: &str, port: u16, tls: bool| {
         let stream = net::Stream::connect_host(host, port, tls)?;
+        // Apple's servers and the anisette servers have a time limit (#12).
+        // rootshell documents its receive limit for TCP and UDP: should it
+        // refuse one on TLS, the connection goes on without, as before.
+        if let Some(limit) = apple::read_limit(host)
+            && let Err(error) = stream.set_read_limit(Some(limit))
+        {
+            terminal::log(format!("no read limit for {host}: {error}"));
+        }
         Ok(Box::new(stream) as Box<dyn isideload::http::Stream>)
     }));
     isideload_vfs::set_vfs(Box::new(vfs::StdVfs::new(state.work())));
@@ -896,8 +907,7 @@ fn sign_in(
         _ => None,
     };
     if let Some(hash) = &kept_one
-        && let Some((developer, token)) =
-            wait(async { Ok(apple::kept_sign_in(state, hash, anisette).await) })?
+        && let Some((developer, token)) = wait(apple::kept_sign_in(state, hash, anisette))?
     {
         terminal::say("Signed in.");
         terminal::say("./atelier-install.wasm --other-apple-id signs in with another Apple ID.");
@@ -919,8 +929,7 @@ fn sign_in(
     // Not again, when it was just tried.
     if with_token
         && kept_one.as_ref() != Some(&hash)
-        && let Some((developer, token)) =
-            wait(async { Ok(apple::kept_sign_in(state, &hash, anisette).await) })?
+        && let Some((developer, token)) = wait(apple::kept_sign_in(state, &hash, anisette))?
     {
         terminal::say("Signed in.");
         return Ok((
@@ -1009,9 +1018,7 @@ fn sign_in_on_page(
         let hash = AppleIdHash::of(&email);
         if with_token && tried.as_ref() != Some(&hash) {
             tried = Some(hash.clone());
-            if let Some((developer, token)) =
-                wait(async { Ok(apple::kept_sign_in(state, &hash, anisette).await) })?
-            {
+            if let Some((developer, token)) = wait(apple::kept_sign_in(state, &hash, anisette))? {
                 terminal::say("Signed in.");
                 return Ok((
                     developer,
