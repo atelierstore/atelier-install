@@ -196,11 +196,14 @@
 </template>
 
 <template id="stopped">
-  <!-- What stopped it is the installer's. -->
+  <!-- What stopped it is the installer's. When it's Apple's servers
+       failing, a link of its own opens Apple's System Status, as the
+       mockup of 29 Nov 2026 has it (atelier-install#12). -->
   <h2>The install stopped</h2>
   <p data-field="what"></p>
   <ul class="next" data-field="next"></ul>
   <a class="btn btn-primary" href="shortcuts://run-shortcut?name=Install%20Atelier">Run the Shortcut again</a>
+  <a class="out-link" data-part="apple-down" href="https://www.apple.com/support/systemstatus/" hidden>Check Apple's System Status<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 11l6-6M6 5h5v5"/></svg></a>
   <p class="note">rootshell's terminal says the same, and atelier-install.log, in rootshell's folder, has the details.</p>
 </template>
 

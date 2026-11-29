@@ -6,8 +6,9 @@
 //! and without a runtime: what it asks, it asks right away.
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use isideload::SideloadError;
 use isideload::anisette::AnisetteClientInfo;
@@ -51,6 +52,47 @@ const MACHINE_NAME: &str = "Atelier Installer";
 const TOO_MANY_CERTIFICATES: i64 = 7460;
 /// What a wrong password stops with, which the page asks again after.
 pub const WRONG_PASSWORD: &str = "Apple says the Apple ID or password is wrong";
+/// What a sign-in with the password says when Apple's own servers failed,
+/// and the words for a step, or a sign-in with Apple's token, as Atelier
+/// says them (atelierstore/Atelier#42, approved on 20 Nov 2026).
+const SIGN_IN_DOWN: &str =
+    "Apple's sign-in isn't working right now, so it isn't your password or your connection";
+const SERVERS_DOWN: &str = "Apple's servers aren't working right now";
+/// What a sign-in or a step says when Apple sent nothing in time.
+const NO_ANSWER: &str = "Apple didn't answer in time";
+const TRY_LATER: &str = "Try again later.";
+/// Apple's System Status page, which a stop for Apple's servers failing
+/// points to, as the page's template does.
+pub const SYSTEM_STATUS: &str = "https://www.apple.com/support/systemstatus/";
+/// How long a read from Apple's servers waits for something to come
+/// (#12), as Atelier gives each step with Apple a minute: a sign-in takes 2
+/// to 6 seconds. The time the code is asked for isn't in it, as no request
+/// is open meanwhile.
+const APPLE_TIME_LIMIT: Duration = Duration::from_secs(60);
+/// How long a read from an anisette server waits: one that doesn't answer
+/// then fails as that server, and the sign-in tries the next one, rather
+/// than taking Apple's minute and failing as Apple.
+const ANISETTE_TIME_LIMIT: Duration = Duration::from_secs(30);
+/// The host of Apple's developer services, which Apple's token goes to.
+const DEVELOPER_SERVICES: &str = "developerservices2.apple.com";
+/// What isideload 0.5.2 says when Apple's answer isn't the plist it should
+/// be, as when a server of Apple's that's down answers with a web page:
+/// GrandSlam's (the URL bag, the sign-in, the code, the anisette machine's
+/// provisioning) and the developer services'.
+const UNREADABLE_FROM_APPLE: [&str; 6] = [
+    "Failed to parse URL Bag plist",
+    "URL Bag plist missing 'urls' dictionary",
+    "Failed to parse grandslam response plist",
+    "grandslam response missing 'Response'",
+    "Failed to parse trusted device response plist",
+    "Failed to parse developer request plist",
+];
+/// What Apple says along with a code when it says nothing, as with -27589
+/// at the code on 17 Nov 2026.
+const NOTHING_SAID: &str = "Error Description not available";
+/// The hosts of the anisette servers this run signs in through, whose
+/// reads get [`ANISETTE_TIME_LIMIT`].
+static ANISETTE_HOSTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The most times to ask which certificate to revoke. isideload asks Apple
 /// for the certificate 4 times in all, coming here after each "too many
 /// certificates", and not again after the fourth, when a revoke would be
@@ -127,6 +169,43 @@ fn last_of(mut list: List, stalled: &[String]) -> List {
     list
 }
 
+/// How long a read from `host` waits for something to come before it fails
+/// (#12): Apple's servers and the anisette servers signed in through have a
+/// limit, and the others, such as the IPA's, wait however long, as before.
+/// rootshell only has limits from 1.0.16-177 on.
+pub fn read_limit(host: &str) -> Option<Duration> {
+    if is_apple(host) {
+        Some(APPLE_TIME_LIMIT)
+    } else if ANISETTE_HOSTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|anisette| anisette == host)
+    {
+        Some(ANISETTE_TIME_LIMIT)
+    } else {
+        None
+    }
+}
+
+/// Gives the reads from the anisette server at `url` their limit.
+fn limit_reads_from(url: &str) {
+    let Some(host) = isideload::http::host(url) else {
+        return;
+    };
+    let mut hosts = ANISETTE_HOSTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !hosts.contains(&host) {
+        hosts.push(host);
+    }
+}
+
+/// Whether `host` is Apple's.
+fn is_apple(host: &str) -> bool {
+    host == "apple.com" || host.ends_with(".apple.com")
+}
+
 /// Signs in to Apple's developer services: the session, Apple's token for
 /// it, with the anisette server it went through, and whether that token is
 /// kept for the next run (token.rs).
@@ -157,8 +236,11 @@ pub async fn sign_in(
             Err(report) => {
                 let problem = Problem::of(&report, cancelled.load(Ordering::SeqCst));
                 terminal::log(format!("sign-in failed: {problem:?}"));
+                if problem.apples() {
+                    terminal::log(format!("  {}", chain(&report)));
+                }
                 server = route.next(problem.failure());
-                last = Some(problem);
+                last = Some(problem.over(last));
             }
         }
     }
@@ -277,6 +359,7 @@ async fn attempt(
     password: &str,
     cancelled: Arc<AtomicBool>,
 ) -> Result<(DeveloperSession, Token), Report> {
+    limit_reads_from(&server.url);
     let client_info = client_info(list, server).await?;
     ready_machine(state, server, &client_info.0)?;
     let provider = provider(state, &server.url, Some(client_info.clone()))?;
@@ -314,17 +397,21 @@ async fn attempt(
 /// Signs in with the token an earlier sign-in kept for `account`, without
 /// the password, through the anisette server that one went through: the
 /// session, and that token. None when there's no token worth trying, or
-/// Apple doesn't take it, which it then deletes. `own`: the server the
-/// user asked for, if any.
+/// Apple doesn't take it, which it then deletes, or it didn't go through:
+/// the password then signs in. Err when Apple's servers failed (#12): the
+/// token is kept, and the password isn't tried in its place, as Apple
+/// would fail it too. `own`: the server the user asked for, if any.
 pub async fn kept_sign_in(
     state: &State,
     account: &AppleIdHash,
     own: Option<&str>,
-) -> Option<(DeveloperSession, Token)> {
-    let token = Token::load(state, account, kept::now())?;
+) -> Result<Option<(DeveloperSession, Token)>, Stop> {
+    let Some(token) = Token::load(state, account, kept::now()) else {
+        return Ok(None);
+    };
     if own.is_some_and(|own| own != token.server) {
         terminal::log("kept sign-in: not tried, another server was asked for");
-        return None;
+        return Ok(None);
     }
     // What a run stopped waiting for goes last, this run's attempt with the
     // token included; servers() says it otherwise.
@@ -334,7 +421,7 @@ pub async fn kept_sign_in(
     }
     if let Some(why) = not_worth_trying(&token, state) {
         terminal::log(format!("kept sign-in: not tried, {why}"));
-        return None;
+        return Ok(None);
     }
     terminal::say("Signing in with Apple's token from the last sign-in, without the password…");
     terminal::say("If nothing more shows within a minute, its server isn't answering: press");
@@ -351,10 +438,11 @@ pub async fn kept_sign_in(
         Ok(developer) => {
             state.set_last_server(&token.server);
             state.clear_stalled();
-            Some((developer, token))
+            Ok(Some((developer, token)))
         }
         Err(report) => {
             let refused = refused(&report);
+            let problem = Problem::of(&report, false);
             terminal::log(format!(
                 "kept sign-in failed{}: {}",
                 if refused { ", refused" } else { "" },
@@ -365,10 +453,15 @@ pub async fn kept_sign_in(
                 terminal::say(
                     "Apple doesn't take that token any more, so this run asks for the password.",
                 );
+            } else if problem.down() {
+                terminal::log(format!(
+                    "kept sign-in: {problem:?}, so the token is kept and the password isn't tried"
+                ));
+                return Err(problem.explain_step(None));
             } else {
                 terminal::say("That didn't go through, so this run asks for the password.");
             }
-            None
+            Ok(None)
         }
     }
 }
@@ -394,6 +487,7 @@ async fn resume(
     account: &AppleIdHash,
     token: &Token,
 ) -> Result<DeveloperSession, Report> {
+    limit_reads_from(&token.server);
     let provider = provider(state, &token.server, token.client_info.clone())?;
     // Only its GrandSlam client and anisette are used, which don't take the
     // Apple ID: the account isn't signed in to here.
@@ -412,11 +506,14 @@ async fn resume(
 }
 
 /// Whether Apple refused a kept token, rather than not answering: its
-/// developer services said no, with a code, or with HTTP's 401 or 403.
+/// developer services said no, with a code, or with HTTP's 401 or 403. Not
+/// GrandSlam's 401, which refuses the anisette machine rather than the
+/// token (#12).
 fn refused(report: &Report) -> bool {
     matches!(Problem::of(report, false), Problem::Developer(..))
         || report.iter_reports().any(|node| {
             node.downcast_current_context::<isideload::http::Error>()
+                .filter(|error| error.host().as_deref() == Some(DEVELOPER_SERVICES))
                 .and_then(isideload::http::Error::status)
                 .is_some_and(|status| status.as_u16() == 401 || status.as_u16() == 403)
         })
@@ -572,14 +669,20 @@ fn ask_code_on_page(
 }
 
 /// What went wrong with Apple, from isideload's report.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum Problem {
     Cancelled,
     /// Apple's sign-in refused it, with Apple's code.
     SignIn(i64, String),
     /// Apple's developer services refused it, with Apple's code.
     Developer(i64, String),
-    /// Anything else, such as a server that didn't answer.
+    /// Apple's own servers failed (#12): an `apple.com` host answered with
+    /// an HTTP error, its status, or with an answer that can't be read, 0.
+    Apple(u16),
+    /// Apple sent nothing within [`APPLE_TIME_LIMIT`] (#12).
+    NoAnswer,
+    /// Anything else, such as an anisette server that didn't answer, or no
+    /// network.
     Other(String),
 }
 
@@ -599,15 +702,61 @@ impl Problem {
                 _ => {}
             }
         }
-        Problem::Other(chain(report))
+        apples(report).unwrap_or_else(|| Problem::Other(chain(report)))
+    }
+
+    /// Whether Apple's own servers failed or didn't answer.
+    fn apples(&self) -> bool {
+        matches!(self, Problem::Apple(_) | Problem::NoAnswer)
+    }
+
+    /// Whether Apple's servers are failing whatever the anisette server, so
+    /// that another one, or the password in place of Apple's token, won't
+    /// change it (#12): no answer in time, a server error, too many
+    /// requests, or an answer that can't be read. Apple's 401 and other 4xx
+    /// can be one anisette server's machine being refused, as on 17 Nov
+    /// 2026, when Apple refused every new machine with a 401.
+    fn down(&self) -> bool {
+        match self {
+            Problem::NoAnswer => true,
+            Problem::Apple(status) => !(400..500).contains(status) || *status == 429,
+            _ => false,
+        }
     }
 
     fn failure(&self) -> Failure {
         match self {
             Problem::Cancelled | Problem::Developer(..) => Failure::Final,
             Problem::SignIn(code, _) => route::failure_of(*code),
-            Problem::Other(_) => Failure::Server,
+            Problem::Apple(_) | Problem::NoAnswer if self.down() => Failure::Final,
+            Problem::Apple(_) | Problem::NoAnswer | Problem::Other(_) => Failure::Server,
         }
+    }
+
+    /// The problem a sign-in that went on past `last` should end on, should
+    /// it end here: once Apple's servers failed through one anisette
+    /// server, the connection works, so a later server that failed by
+    /// itself doesn't make it the connection's fault.
+    fn over(self, last: Option<Problem>) -> Problem {
+        match (self, last) {
+            (Problem::Other(_), Some(apple @ Problem::Apple(_))) => apple,
+            (problem, _) => problem,
+        }
+    }
+
+    /// What a step with Apple, `what`, says when Apple's servers failed:
+    /// "`what`, as Apple's servers aren't working right now". Without a
+    /// step, as for a sign-in with Apple's token, the reason alone.
+    fn explain_step(&self, what: Option<&str>) -> Stop {
+        let why = match self {
+            Problem::NoAnswer => NO_ANSWER,
+            _ => SERVERS_DOWN,
+        };
+        let what = match what {
+            Some(what) => format!("{what}, as {why}"),
+            None => why.to_string(),
+        };
+        Stop::new(what).next(TRY_LATER).apple_down()
     }
 
     /// What to tell the user, in the app's words.
@@ -621,12 +770,18 @@ impl Problem {
                 Stop::new("Apple isn't letting apps like Atelier sign in right now")
                     .next("It has happened on and off since October. Try again later.")
             }
+            Problem::SignIn(code, message) if message.trim_end_matches('.') == NOTHING_SAID => {
+                Stop::new(format!(
+                    "Apple refused the sign-in ({code}) without saying why"
+                ))
+            }
             Problem::SignIn(code, message) => {
                 Stop::new(format!("Apple refused the sign-in ({code}): {message}"))
             }
-            Problem::Developer(code, message) => Stop::new(format!(
-                "Apple's developer services refused it ({code}): {message}"
-            )),
+            Problem::Developer(code, message) => developer_refused(code, &message),
+            // Through the user's own anisette server too: it's Apple.
+            Problem::Apple(_) => Stop::new(SIGN_IN_DOWN).next(TRY_LATER).apple_down(),
+            Problem::NoAnswer => Stop::new(NO_ANSWER).next(TRY_LATER).apple_down(),
             Problem::Other(message) => {
                 terminal::log(format!("last error: {message}"));
                 let servers = if tried > 1 {
@@ -639,6 +794,49 @@ impl Problem {
             }
         }
     }
+}
+
+/// What Apple's developer services refusing it with `code` says, without
+/// Apple's sentence when it's only a placeholder.
+fn developer_refused(code: i64, message: &str) -> Stop {
+    if message.trim_end_matches('.') == NOTHING_SAID {
+        Stop::new(format!(
+            "Apple's developer services refused it ({code}) without saying why"
+        ))
+    } else {
+        Stop::new(format!(
+            "Apple's developer services refused it ({code}): {message}"
+        ))
+    }
+}
+
+/// Whether Apple's own servers failed (#12), rather than the anisette
+/// server or the connection: an `apple.com` host sent nothing in time,
+/// answered with an HTTP error, its status, or with an answer that can't be
+/// read, 0. When isideload has used up its retries of a 429, it only says
+/// so in words.
+fn apples(report: &Report) -> Option<Problem> {
+    let mut unreadable = false;
+    for node in report.iter_reports() {
+        if let Some(error) = node.downcast_current_context::<isideload::http::Error>()
+            && error.host().is_some_and(|host| is_apple(&host))
+        {
+            if error.is_timeout() {
+                return Some(Problem::NoAnswer);
+            }
+            if let Some(status) = error.status() {
+                return Some(Problem::Apple(status.as_u16()));
+            }
+        }
+        let context = node.format_current_context().to_string();
+        if context.contains("Received 429 Too Many Requests") {
+            return Some(Problem::Apple(429));
+        }
+        unreadable |= UNREADABLE_FROM_APPLE
+            .iter()
+            .any(|said| context.contains(said));
+    }
+    unreadable.then_some(Problem::Apple(0))
 }
 
 /// A report's chain of contexts, without its attachments, which can hold
@@ -734,13 +932,12 @@ pub async fn sign(
                 "This Apple ID has as many certificates as Apple allows, and none was revoked",
             )
             .next("Run this again to pick one to revoke."),
-            Problem::Developer(code, message) => Stop::new(format!(
-                "Apple's developer services refused it ({code}): {message}"
-            )),
+            Problem::Developer(code, message) => developer_refused(code, &message),
             Problem::SignIn(code, message) => {
                 Stop::new(format!("Apple refused it ({code}): {message}"))
             }
-            Problem::Cancelled | Problem::Other(_) => {
+            problem if problem.down() => problem.explain_step(Some(what)),
+            Problem::Cancelled | Problem::Apple(_) | Problem::NoAnswer | Problem::Other(_) => {
                 Stop::new(format!("{what}: {}", chain(&report)))
             }
         }
@@ -1096,10 +1293,10 @@ mod tests {
         let state = State::at(folder.clone());
         let (account, server) = (AppleIdHash::of("a@example.com"), "https://ani.example");
         let tried = |own: Option<&str>| {
-            crate::blocking::run(kept_sign_in(&state, &account, own))
-                .ok()
-                .flatten()
-                .is_some()
+            !matches!(
+                crate::blocking::run(kept_sign_in(&state, &account, own)),
+                Ok(Ok(None))
+            )
         };
         // None kept.
         assert!(!tried(None));
@@ -1130,6 +1327,321 @@ mod tests {
         assert!(state.stalled_at(server));
         assert_eq!(state.take_stalled(), (vec![server.to_string()], None));
 
+        assert!(Token::load(&state, &account, kept::now()).is_some());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Apple's servers as the tests have them, with neither a thread nor a
+    /// socket, so that they run as WASI too: a connection to an `apple.com`
+    /// host answers by the request's path. `/status/N` answers HTTP status
+    /// N, `/silent` sends nothing in time, as rootshell's receive limit
+    /// ends it, and anything else, such as GrandSlam's URL bag, a web page,
+    /// as Apple's servers did on 17 Nov 2026. Other hosts connect as they
+    /// would without it.
+    #[derive(Default)]
+    struct Apple {
+        request: Vec<u8>,
+        answer: Option<std::io::Cursor<Vec<u8>>>,
+    }
+
+    /// The URL bag's requests, by the client info they sent.
+    static BAG_ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    impl std::io::Write for Apple {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.request.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl std::io::Read for Apple {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.answer.is_none() {
+                let request = String::from_utf8_lossy(&self.request).into_owned();
+                let path = request.split(' ').nth(1).unwrap_or("/").to_string();
+                let answer = if path == "/silent" {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                } else if let Some(status) = path.strip_prefix("/status/") {
+                    format!("HTTP/1.1 {status} Whatever\r\nContent-Length: 0\r\n\r\n")
+                } else {
+                    if path == "/grandslam/GsService2/lookup" {
+                        let client_info = request
+                            .lines()
+                            .find_map(|line| line.strip_prefix("X-Mme-Client-Info: "))
+                            .unwrap_or("")
+                            .to_string();
+                        BAG_ASKED.lock().unwrap().push(client_info);
+                    }
+                    let page = "<html><body>Service Unavailable</body></html>";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{page}",
+                        page.len()
+                    )
+                };
+                self.answer = Some(std::io::Cursor::new(answer.into_bytes()));
+            }
+            self.answer
+                .as_mut()
+                .map_or(Ok(0), |answer| answer.read(buf))
+        }
+    }
+
+    fn apple_stand_in() {
+        static SET: std::sync::Once = std::sync::Once::new();
+        SET.call_once(|| {
+            isideload::http::set_connector(Arc::new(|host: &str, port: u16, tls: bool| {
+                if is_apple(host) {
+                    return Ok(Box::new(Apple::default()) as Box<dyn isideload::http::Stream>);
+                }
+                if tls {
+                    return Err(std::io::ErrorKind::Unsupported.into());
+                }
+                Ok(Box::new(std::net::TcpStream::connect((host, port))?)
+                    as Box<dyn isideload::http::Stream>)
+            }));
+        });
+    }
+
+    /// What a request to `url` fails with.
+    fn failed(url: &str) -> isideload::http::Error {
+        apple_stand_in();
+        crate::blocking::run(async {
+            isideload::http::Client::new()
+                .post(url)
+                .send()
+                .await?
+                .error_for_status()
+        })
+        .unwrap()
+        .unwrap_err()
+    }
+
+    #[test]
+    fn apples_http_errors_are_apple_failing() {
+        // Apple refusing a new anisette machine on 17 Nov 2026, under
+        // isideload's contexts: another server may get through.
+        let provisioning = Report::new(failed("https://gsa.apple.com/status/401"))
+            .context("Received error response from grandslam")
+            .context("Failed to send end provisioning request")
+            .context("Failed to provision")
+            .context("Failed to get anisette data for login")
+            .into_dynamic();
+        let problem = Problem::of(&provisioning, false);
+        assert_eq!(problem, Problem::Apple(401));
+        assert!(!problem.down());
+        assert_eq!(problem.failure(), Failure::Server);
+
+        let developer = Report::new(failed("https://developerservices2.apple.com/status/503"))
+            .context("Developer request failed")
+            .into_dynamic();
+        let problem = Problem::of(&developer, false);
+        assert_eq!(problem, Problem::Apple(503));
+        assert!(problem.down());
+        assert_eq!(problem.failure(), Failure::Final);
+
+        // isideload retries a 429 itself, then says so in words.
+        let busy = report!("Received 429 Too Many Requests, no retries left")
+            .context("Failed to get anisette data for login")
+            .into_dynamic();
+        assert_eq!(Problem::of(&busy, false), Problem::Apple(429));
+        assert!(Problem::Apple(429).down());
+    }
+
+    #[test]
+    fn an_answer_from_apple_that_isnt_a_plist_is_apple_failing() {
+        let page = report!("Expected plist, found HTML")
+            .context("Failed to parse grandslam response plist")
+            .context("Failed to send start provisioning request")
+            .into_dynamic();
+        assert_eq!(Problem::of(&page, false), Problem::Apple(0));
+        assert!(Problem::Apple(0).down());
+        let bag = report!("URL Bag plist missing 'urls' dictionary").into_dynamic();
+        assert_eq!(Problem::of(&bag, false), Problem::Apple(0));
+    }
+
+    #[test]
+    fn apple_sending_nothing_in_time_stops_the_sign_in() {
+        let silent = Report::new(failed("https://gsa.apple.com/silent"))
+            .context("Failed to send grandslam request")
+            .into_dynamic();
+        let problem = Problem::of(&silent, false);
+        assert_eq!(problem, Problem::NoAnswer);
+        assert_eq!(problem.failure(), Failure::Final);
+    }
+
+    #[test]
+    fn the_anisette_servers_own_failures_are_not_apples() {
+        let server = report!("the server answered 500 Internal Server Error")
+            .context("Failed to get anisette data for login")
+            .into_dynamic();
+        assert!(matches!(Problem::of(&server, false), Problem::Other(_)));
+        let socket = report!("Provisioning socket closed unexpectedly")
+            .context("Failed to provision")
+            .into_dynamic();
+        assert_eq!(Problem::of(&socket, false).failure(), Failure::Server);
+        assert!(is_apple("gsa.apple.com"));
+        assert!(is_apple("apple.com"));
+        assert!(!is_apple("notapple.com"));
+        assert!(!is_apple("apple.com.example"));
+    }
+
+    #[test]
+    fn apples_own_code_still_wins() {
+        let refused = Report::new(SideloadError::AuthWithMessage(-27589, NOTHING_SAID.into()))
+            .context("Trusted device 2FA rejected")
+            .into_dynamic();
+        let problem = Problem::of(&refused, false);
+        assert_eq!(problem, Problem::SignIn(-27589, NOTHING_SAID.into()));
+        // Apple's placeholder isn't quoted.
+        assert_eq!(
+            problem.explain(1).what,
+            "Apple refused the sign-in (-27589) without saying why"
+        );
+        assert_eq!(
+            Problem::SignIn(-20209, "Locked".into()).explain(1).what,
+            "Apple says this Apple ID is locked"
+        );
+        assert_eq!(
+            developer_refused(1100, "Your session has expired.").what,
+            "Apple's developer services refused it (1100): Your session has expired."
+        );
+    }
+
+    #[test]
+    fn once_apple_failed_a_later_server_that_failed_by_itself_still_says_apple() {
+        let other = || Problem::Other("couldn't connect".into());
+        assert_eq!(other().over(Some(Problem::Apple(401))), Problem::Apple(401));
+        assert_eq!(other().over(None), other());
+        assert_eq!(other().over(Some(other())), other());
+        assert_eq!(
+            Problem::SignIn(-20101, "".into()).over(Some(Problem::Apple(401))),
+            Problem::SignIn(-20101, "".into())
+        );
+    }
+
+    #[test]
+    fn says_its_apple_in_atelier_s_words() {
+        for problem in [Problem::Apple(503), Problem::Apple(401), Problem::Apple(0)] {
+            let stop = problem.explain(4);
+            assert_eq!(stop.what, SIGN_IN_DOWN);
+            assert_eq!(stop.next, [TRY_LATER]);
+            assert!(stop.apple_down);
+        }
+        let stop = Problem::NoAnswer.explain(1);
+        assert_eq!(stop.what, "Apple didn't answer in time");
+        assert!(stop.apple_down);
+        let stop = Problem::Apple(503).explain_step(Some("Couldn't get the Apple ID's team"));
+        assert_eq!(
+            stop.what,
+            "Couldn't get the Apple ID's team, as Apple's servers aren't working right now"
+        );
+        assert_eq!(stop.next, [TRY_LATER]);
+        assert_eq!(
+            Problem::NoAnswer
+                .explain_step(Some("Couldn't sign it"))
+                .what,
+            "Couldn't sign it, as Apple didn't answer in time"
+        );
+        assert_eq!(
+            Problem::Apple(503).explain_step(None).what,
+            "Apple's servers aren't working right now"
+        );
+        // No connection stays the connection.
+        let stop = Problem::Other("couldn't connect".into()).explain(2);
+        assert_eq!(
+            stop.what,
+            "Couldn't reach the servers Atelier signs in through"
+        );
+        assert!(!stop.apple_down);
+    }
+
+    #[test]
+    fn grandslams_401_is_not_the_token_refused() {
+        let provisioning = Report::new(failed("https://gsa.apple.com/status/401"))
+            .context("Received error response from grandslam")
+            .into_dynamic();
+        assert!(!refused(&provisioning));
+        let developer = Report::new(failed("https://developerservices2.apple.com/status/401"))
+            .context("Developer request failed")
+            .into_dynamic();
+        assert!(refused(&developer));
+    }
+
+    #[test]
+    fn reads_from_apple_and_the_anisette_servers_have_a_limit() {
+        assert_eq!(read_limit("gsa.apple.com"), Some(APPLE_TIME_LIMIT));
+        assert_eq!(
+            read_limit("developerservices2.apple.com"),
+            Some(APPLE_TIME_LIMIT)
+        );
+        assert_eq!(read_limit("limited.ani.example"), None);
+        limit_reads_from("https://limited.ani.example");
+        assert_eq!(read_limit("limited.ani.example"), Some(ANISETTE_TIME_LIMIT));
+        assert_eq!(read_limit("github.com"), None);
+    }
+
+    #[test]
+    fn a_sign_in_stops_at_the_first_server_when_apple_fails() {
+        let folder = crate::testing::scratch("apple-fails");
+        let state = State::at(folder.clone());
+        apple_stand_in();
+        let client_info =
+            "<MacBookPro18,3> <Mac OS X;13.4.1;22F82> <com.apple.AuthKit/1 (sign-in-stops)>";
+        let mut servers = list(&[
+            "https://one.ani.example",
+            "https://two.ani.example",
+            "https://three.ani.example",
+        ]);
+        servers.client_info = Some((client_info.into(), "akd/1.0".into()));
+        let stop = crate::blocking::run(sign_in(&state, &servers, "a@example.com", "password"))
+            .unwrap()
+            .err()
+            .unwrap();
+        assert_eq!(stop.what, SIGN_IN_DOWN);
+        assert!(stop.apple_down);
+        let asked = BAG_ASKED.lock().unwrap();
+        assert_eq!(asked.iter().filter(|sent| *sent == client_info).count(), 1);
+        drop(asked);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn apples_token_is_kept_and_the_password_not_asked_when_apple_fails() {
+        use isideload::anisette::remote_v3::ANISETTE_STATE_KEY;
+
+        let folder = crate::testing::scratch("kept-apple-fails");
+        let state = State::at(folder.clone());
+        apple_stand_in();
+        let (account, server) = (AppleIdHash::of("b@example.com"), "https://kept.ani.example");
+        Token {
+            server: server.into(),
+            client_info: Some((
+                "<Mac> <Mac OS X;13.4.1;22F82> <kept>".into(),
+                "akd/1.0".into(),
+            )),
+            adsid: "000123-45-6789".into(),
+            token: "a token".into(),
+            duration: 3600,
+            expiry: 0,
+            saved_at: kept::now(),
+        }
+        .save(&state, &account)
+        .unwrap();
+        let anisette = state.anisette(server);
+        std::fs::create_dir_all(&anisette).unwrap();
+        std::fs::write(anisette.join(ANISETTE_STATE_KEY), b"state").unwrap();
+
+        let stop = match crate::blocking::run(kept_sign_in(&state, &account, None)).unwrap() {
+            Err(stop) => stop,
+            Ok(signed_in) => panic!("went on: {}", signed_in.is_some()),
+        };
+        assert_eq!(stop.what, SERVERS_DOWN);
+        assert_eq!(stop.next, [TRY_LATER]);
+        assert!(stop.apple_down);
         assert!(Token::load(&state, &account, kept::now()).is_some());
         std::fs::remove_dir_all(folder).unwrap();
     }

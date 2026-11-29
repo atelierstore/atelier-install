@@ -15,6 +15,9 @@ use std::time::Instant;
 pub struct Stop {
     pub what: String,
     pub next: Vec<String>,
+    /// Whether it's Apple's servers failing, which Apple's System Status
+    /// page may say more about (#12).
+    pub apple_down: bool,
 }
 
 impl Stop {
@@ -22,12 +25,19 @@ impl Stop {
         Stop {
             what: what.into(),
             next: Vec::new(),
+            apple_down: false,
         }
     }
 
     /// Adds a line on what to do next.
     pub fn next(mut self, line: impl Into<String>) -> Self {
         self.next.push(line.into());
+        self
+    }
+
+    /// Marks it as Apple's servers failing.
+    pub fn apple_down(mut self) -> Self {
+        self.apple_down = true;
         self
     }
 }

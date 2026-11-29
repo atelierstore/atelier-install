@@ -810,6 +810,25 @@ impl Error {
     pub fn is_connect(&self) -> bool {
         matches!(self.kind, Kind::Connect(_))
     }
+
+    /// The host the request went to, when the error has its URL.
+    pub fn host(&self) -> Option<String> {
+        host(self.url.as_deref()?)
+    }
+
+    /// Whether the server, once connected, sent nothing within the
+    /// connection's read limit.
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            &self.kind,
+            Kind::Io(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+        )
+    }
+}
+
+/// The host of `url`, without brackets around an IPv6 address.
+pub fn host(url: &str) -> Option<String> {
+    Target::parse(url).ok().map(|target| target.host)
 }
 
 impl fmt::Display for Error {
@@ -1019,6 +1038,39 @@ mod tests {
         assert!(error.to_string().contains("404"));
         assert!(error.to_string().contains(&url));
         assert!(!error.without_url().to_string().contains(&url));
+    }
+
+    #[test]
+    fn an_error_says_its_host_and_whether_the_server_said_nothing_in_time() {
+        // What a read past the connection's limit fails with: EAGAIN on
+        // rootshell, WouldBlock or TimedOut from std's sockets.
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            let silent = Error::new(Kind::Io(io::Error::from(kind)))
+                .with_url("https://gsa.apple.com/grandslam/GsService2");
+            assert!(silent.is_timeout());
+            assert_eq!(silent.host().as_deref(), Some("gsa.apple.com"));
+        }
+        let unreached = Error::new(Kind::Connect(io::Error::from(io::ErrorKind::TimedOut)));
+        assert!(!unreached.is_timeout());
+        assert_eq!(unreached.host(), None);
+
+        let (port, _) = server(vec![
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        ]);
+        let refused = run(Client::new()
+            .get(format!("http://127.0.0.1:{port}/x"))
+            .send())
+        .unwrap()
+        .error_for_status()
+        .unwrap_err();
+        assert!(!refused.is_timeout());
+        assert_eq!(refused.host().as_deref(), Some("127.0.0.1"));
+        assert_eq!(refused.without_url().host(), None);
+        assert_eq!(
+            host("wss://[::1]:8443/v3/provisioning_session").as_deref(),
+            Some("::1")
+        );
+        assert_eq!(host("not a link"), None);
     }
 
     #[test]
