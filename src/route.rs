@@ -12,6 +12,9 @@ const BUILT_IN: &str = include_str!("anisette.json");
 const VERSION: u64 = 1;
 /// How many more servers a sign-in tries after Apple's first -80045.
 const MORE_AFTER_REFUSAL: u32 = 2;
+/// How many new machines a sign-in makes through one server after Apple
+/// refused its machine, before it goes on to the next server.
+pub const NEW_MACHINES: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Server {
@@ -121,6 +124,14 @@ pub enum Failure {
     /// Apple's "This action cannot be completed at this time" (-80045):
     /// two more servers at most, of another kind.
     Refused,
+    /// Apple refused the server's machine before it looked at the Apple
+    /// ID: "possible environment mismatch" (-29004), which Apple has
+    /// answered most new machines with since 22 Dec 2026, or -22410, for a
+    /// machine made as another client. Apple never takes a machine it
+    /// refused, and each new one has a new chance: the sign-in deletes it,
+    /// and the same server goes again with a new one, `NEW_MACHINES` times
+    /// at most, then the next server.
+    MachineRefused,
     /// Nothing another server would change: a wrong password, a locked
     /// Apple ID, a cancelled code.
     Final,
@@ -132,6 +143,7 @@ pub fn failure_of(code: i64) -> Failure {
         -20101 | -20209 => Failure::Final,
         -22421 => Failure::TryAgain,
         -80045 => Failure::Refused,
+        -29004 | -22410 => Failure::MachineRefused,
         _ => Failure::Server,
     }
 }
@@ -142,6 +154,7 @@ pub struct Route {
     tried: usize,
     position: Option<usize>,
     tried_again: bool,
+    new_machines: u32,
     refusals: u32,
     refused_kinds: Vec<String>,
 }
@@ -164,6 +177,7 @@ impl Route {
             tried: 0,
             position: None,
             tried_again: false,
+            new_machines: 0,
             refusals: 0,
             refused_kinds: Vec::new(),
         }
@@ -185,6 +199,11 @@ impl Route {
                 Some(self.servers[position].clone())
             }
             Failure::TryAgain | Failure::Server => self.advance(position + 1),
+            Failure::MachineRefused if self.new_machines < NEW_MACHINES => {
+                self.new_machines += 1;
+                Some(self.servers[position].clone())
+            }
+            Failure::MachineRefused => self.advance(position + 1),
             Failure::Refused => {
                 self.refusals += 1;
                 if self.refusals > MORE_AFTER_REFUSAL {
@@ -213,6 +232,7 @@ impl Route {
         })?;
         self.position = Some(candidate);
         self.tried_again = false;
+        self.new_machines = 0;
         self.tried += 1;
         Some(self.servers[candidate].clone())
     }
@@ -352,6 +372,29 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_machine_is_made_again_through_the_same_server() {
+        let mut route = Route::new(&list(&[None, None, None], 2), None);
+        route.start();
+        for _ in 0..NEW_MACHINES {
+            assert_eq!(
+                url(route.next(Failure::MachineRefused)).as_deref(),
+                Some("https://s0.example")
+            );
+        }
+        // Then the next server, which gets new machines of its own, and
+        // still counts once.
+        assert_eq!(
+            url(route.next(Failure::MachineRefused)).as_deref(),
+            Some("https://s1.example")
+        );
+        assert_eq!(
+            url(route.next(Failure::MachineRefused)).as_deref(),
+            Some("https://s1.example")
+        );
+        assert_eq!(route.next(Failure::Server), None);
+    }
+
+    #[test]
     fn a_final_failure_stops() {
         let mut route = Route::new(&list(&[None, None], 2), None);
         route.start();
@@ -359,6 +402,8 @@ mod tests {
         assert_eq!(failure_of(-20209), Failure::Final);
         assert_eq!(failure_of(-22421), Failure::TryAgain);
         assert_eq!(failure_of(-80045), Failure::Refused);
+        assert_eq!(failure_of(-29004), Failure::MachineRefused);
+        assert_eq!(failure_of(-22410), Failure::MachineRefused);
         assert_eq!(failure_of(-1), Failure::Server);
     }
 }
