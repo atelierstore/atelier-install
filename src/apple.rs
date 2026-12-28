@@ -239,6 +239,9 @@ pub async fn sign_in(
                 if problem.apples() {
                     terminal::log(format!("  {}", chain(&report)));
                 }
+                if problem.failure() == Failure::MachineRefused {
+                    forget_machine(state, &current);
+                }
                 server = route.next(problem.failure());
                 last = Some(problem.over(last));
             }
@@ -349,6 +352,21 @@ fn ready_machine(state: &State, server: &Server, client_info: &str) -> Result<()
     };
     terminal::log(format!("sign-in: {what}, sending {client_info}{own}"));
     Ok(())
+}
+
+/// Deletes `server`'s machine, which Apple refused, for the next sign-in
+/// through it to make a new one, and says so in the log.
+fn forget_machine(state: &State, server: &Server) {
+    match machine::forget(&state.anisette(&server.url)) {
+        Ok(_) => terminal::log(format!(
+            "sign-in: Apple refused {}'s machine, so it's deleted",
+            server.name
+        )),
+        Err(error) => terminal::log(format!(
+            "sign-in: deleting {}'s machine: {error}",
+            server.name
+        )),
+    }
 }
 
 async fn attempt(

@@ -68,6 +68,18 @@ pub fn ready(folder: &Path, client_info: &str) -> io::Result<Readiness> {
     Ok(readiness)
 }
 
+/// Deletes the state in `folder`, for the next sign-in through the server
+/// to make a new machine: Apple refused this one (-29004 or -22410), and
+/// doesn't take a machine it has refused. The note stays, as the new one is
+/// made as the same client info. Whether there was one to delete.
+pub fn forget(folder: &Path) -> io::Result<bool> {
+    match fs::remove_file(folder.join(ANISETTE_STATE_KEY)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +131,21 @@ mod tests {
         assert_eq!(made_as(&folder), None);
         assert_eq!(ready(&folder, MAC_OS_X).unwrap(), Readiness::Replaced(None));
         assert!(!folder.join(ANISETTE_STATE_KEY).exists());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_refused_machine_goes_and_the_next_is_made_as_the_same_client_info() {
+        let folder = crate::testing::scratch("machine-refused");
+        assert_eq!(ready(&folder, MAC_OS_X).unwrap(), Readiness::New);
+        make_state(&folder);
+        assert!(forget(&folder).unwrap());
+        assert!(!folder.join(ANISETTE_STATE_KEY).exists());
+        assert_eq!(ready(&folder, MAC_OS_X).unwrap(), Readiness::New);
+        make_state(&folder);
+        assert_eq!(made_as(&folder).as_deref(), Some(MAC_OS_X));
+        assert!(forget(&folder).unwrap());
+        assert!(!forget(&folder).unwrap(), "none left to delete");
         fs::remove_dir_all(folder).unwrap();
     }
 
